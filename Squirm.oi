@@ -1,0 +1,533 @@
+#-- Squirm Hub | Dandy's World
+-- RightControl ou o botão "SQ" abre e fecha a janela.
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local UserInputService = game:GetService("UserInputService")
+local LocalPlayer = Players.LocalPlayer
+
+local env = (getgenv and getgenv()) or _G
+if env.SquirmHubUnload then pcall(env.SquirmHubUnload) end
+
+-- Nomes tirados de um script público (github.com/Beniben345/oi, lido em 30/12/2026).
+-- Não foram medidos por mim no jogo. Se um update renomear algo, ajuste só aqui.
+local Names = {
+    CurrentRoom = "CurrentRoom",
+    Elevators = "Elevators",
+    Elevator = "Elevator",
+    Info = "Info",
+    Panic = "Panic",
+    MonsterSuffix = "Monster",
+    Capsule = "ResearchCapsule",
+    FakeCapsule = "FakeCapsule", -- Rodger disfarçado: o farm nunca coleta
+    Puddles = {
+        Ichor_Puddle_01 = true, Ichor_Puddle_02 = true,
+        Ichor_Puddle_03 = true, FinnIchorPuddle = true,
+    },
+    Items = {
+        AirHorn = true, SmokeBomb = true, ProteinBar = true, Jawbreaker = true,
+        EjectButton = true, HealthKit = true, Bandage = true, Tape = true,
+        Instructions = true, ExtractionSpeedCandy = true, SkillCheckCandy = true,
+        StaminaCandy = true, StealthCandy = true, SpeedCandy = true, Gumball = true,
+        BonBon = true, Chocolate = true, ChocolateBox = true, Pop = true,
+        PopBottle = true, JumperCable = true, Stopwatch = true,
+        ChristmasCookie = true, Ornament = true, Pumpkin = true, Basket = true,
+    },
+}
+
+local Config = {
+    DangerRadius = 35,     -- studs até um Twisted para fugir (não calibrado)
+    MachineTimeout = 120,  -- segundos antes de desistir de uma máquina (não calibrado)
+    ScanInterval = 0.5,
+    ImageId = nil,         -- opcional: "rbxassetid://SEU_ID" como fundo da janela
+}
+
+local State = {
+    Running = true,
+    EspTwisted = false, EspItems = false, EspCapsules = false,
+    EspPuddles = false, EspMachines = false,
+    Farm = false, FarmItems = false,
+}
+env.SquirmHubSkill = false
+
+local connections = {}
+local markers = {}   -- [instância] = { billboard, label, highlight }
+local skipped = {}   -- [instância] = os.clock() até quando ignorar
+local world = { twisted = {}, items = {}, capsules = {}, puddles = {}, machines = {} }
+
+----------------------------------------------------------------- leitura do mundo
+
+local function partOf(inst)
+    if not inst then return nil end
+    if inst:IsA("BasePart") then return inst end
+    if inst:IsA("Model") and inst.PrimaryPart then return inst.PrimaryPart end
+    return inst:FindFirstChild("HumanoidRootPart") or inst:FindFirstChildWhichIsA("BasePart", true)
+end
+
+local function isTwisted(inst)
+    if not inst:IsA("Model") then return false end
+    local name = inst.Name
+    if name:sub(-#Names.MonsterSuffix) == Names.MonsterSuffix then return true end
+    return name:sub(1, 8) == "BlotHand"
+end
+
+local function machineStats(inst)
+    if not inst:IsA("Model") then return nil end
+    local stats = inst:FindFirstChild("Stats")
+    return stats and stats:FindFirstChild("Completed")
+end
+
+local function scan()
+    local found = { twisted = {}, items = {}, capsules = {}, puddles = {}, machines = {} }
+    local root = workspace:FindFirstChild(Names.CurrentRoom) or workspace
+    for _, inst in ipairs(root:GetDescendants()) do
+        local name = inst.Name
+        if isTwisted(inst) then
+            table.insert(found.twisted, inst)
+        elseif name == Names.Capsule or name == Names.FakeCapsule then
+            table.insert(found.capsules, inst)
+        elseif Names.Items[name] then
+            table.insert(found.items, inst)
+        elseif Names.Puddles[name] then
+            table.insert(found.puddles, inst)
+        elseif machineStats(inst) then
+            table.insert(found.machines, inst)
+        end
+    end
+    world = found
+end
+
+local function character()
+    local char = LocalPlayer.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+    if hum and hrp and hum.Health > 0 then return char, hrp end
+    return nil, nil
+end
+
+local function panicActive()
+    local info = workspace:FindFirstChild(Names.Info)
+    local value = info and info:FindFirstChild(Names.Panic)
+    return value ~= nil and value.Value == true
+end
+
+local function twistedNear(position)
+    for _, monster in ipairs(world.twisted) do
+        local part = monster.Parent and partOf(monster)
+        if part and (part.Position - position).Magnitude <= Config.DangerRadius then
+            return true
+        end
+    end
+    return false
+end
+
+----------------------------------------------------------------- interface
+
+local function guiParent()
+    if gethui then return gethui() end
+    local ok, core = pcall(function() return game:GetService("CoreGui") end)
+    if ok and pcall(function() local f = Instance.new("Folder", core); f:Destroy() end) then
+        return core
+    end
+    return LocalPlayer:WaitForChild("PlayerGui")
+end
+
+local function make(class, props, parent)
+    local inst = Instance.new(class)
+    for key, value in pairs(props) do inst[key] = value end
+    inst.Parent = parent
+    return inst
+end
+
+local function corner(inst, radius)
+    make("UICorner", { CornerRadius = UDim.new(0, radius) }, inst)
+end
+
+local Theme = {
+    Back = Color3.fromRGB(18, 22, 20),
+    Panel = Color3.fromRGB(30, 38, 34),
+    Accent = Color3.fromRGB(120, 220, 110),
+    Text = Color3.fromRGB(235, 245, 235),
+}
+
+local gui = make("ScreenGui", { Name = "SquirmHub", ResetOnSpawn = false }, guiParent())
+local espFolder = make("Folder", { Name = "Esp" }, gui)
+
+local window = make("Frame", {
+    Size = UDim2.fromOffset(340, 340), Position = UDim2.new(0.5, -170, 0.5, -170),
+    BackgroundColor3 = Theme.Back, BorderSizePixel = 0, Active = true,
+}, gui)
+corner(window, 10)
+make("UIStroke", { Color = Theme.Accent, Thickness = 2 }, window)
+if Config.ImageId then
+    make("ImageLabel", {
+        Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1,
+        Image = Config.ImageId, ImageTransparency = 0.75, ScaleType = Enum.ScaleType.Crop,
+    }, window)
+end
+
+local title = make("TextLabel", {
+    Size = UDim2.new(1, 0, 0, 36), BackgroundTransparency = 1, Text = "SQUIRM HUB",
+    Font = Enum.Font.FredokaOne, TextSize = 20, TextColor3 = Theme.Accent, Active = true,
+}, window)
+
+local status = make("TextLabel", {
+    Size = UDim2.new(1, -16, 0, 22), Position = UDim2.new(0, 8, 1, -26),
+    BackgroundTransparency = 1, Text = "Pronto", Font = Enum.Font.Gotham,
+    TextSize = 12, TextColor3 = Theme.Text, TextTruncate = Enum.TextTruncate.AtEnd,
+}, window)
+
+local list = make("ScrollingFrame", {
+    Size = UDim2.new(1, -16, 1, -68), Position = UDim2.fromOffset(8, 38),
+    BackgroundTransparency = 1, BorderSizePixel = 0, ScrollBarThickness = 4,
+    CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.Y,
+}, window)
+make("UIListLayout", { Padding = UDim.new(0, 5), SortOrder = Enum.SortOrder.LayoutOrder }, list)
+
+local order = 0
+local function button(text, onClick)
+    order = order + 1
+    local b = make("TextButton", {
+        Size = UDim2.new(1, -8, 0, 30), BackgroundColor3 = Theme.Panel, BorderSizePixel = 0,
+        Text = text, Font = Enum.Font.GothamMedium, TextSize = 13,
+        TextColor3 = Theme.Text, LayoutOrder = order, AutoButtonColor = true,
+    }, list)
+    corner(b, 6)
+    b.MouseButton1Click:Connect(function() onClick(b) end)
+    return b
+end
+
+local function toggle(text, key, onChange)
+    button(text .. ": OFF", function(b)
+        State[key] = not State[key]
+        b.Text = text .. (State[key] and ": ON" or ": OFF")
+        b.BackgroundColor3 = State[key] and Color3.fromRGB(52, 110, 60) or Theme.Panel
+        if onChange then onChange(State[key]) end
+    end)
+end
+
+local dragStart, startPos
+table.insert(connections, title.InputBegan:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1
+        or input.UserInputType == Enum.UserInputType.Touch then
+        dragStart, startPos = input.Position, window.Position
+    end
+end))
+table.insert(connections, UserInputService.InputChanged:Connect(function(input)
+    if dragStart and (input.UserInputType == Enum.UserInputType.MouseMovement
+        or input.UserInputType == Enum.UserInputType.Touch) then
+        local d = input.Position - dragStart
+        window.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X,
+            startPos.Y.Scale, startPos.Y.Offset + d.Y)
+    end
+end))
+table.insert(connections, UserInputService.InputEnded:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1
+        or input.UserInputType == Enum.UserInputType.Touch then
+        dragStart = nil
+    end
+end))
+table.insert(connections, UserInputService.InputBegan:Connect(function(input, typed)
+    if not typed and input.KeyCode == Enum.KeyCode.RightControl then
+        window.Visible = not window.Visible
+    end
+end))
+
+local opener = make("TextButton", {
+    Size = UDim2.fromOffset(42, 42), Position = UDim2.new(0, 10, 0.4, 0),
+    BackgroundColor3 = Theme.Back, Text = "SQ", Font = Enum.Font.FredokaOne,
+    TextSize = 16, TextColor3 = Theme.Accent,
+}, gui)
+corner(opener, 21)
+opener.MouseButton1Click:Connect(function() window.Visible = not window.Visible end)
+
+----------------------------------------------------------------- ESP
+
+local Kinds = {
+    { key = "twisted",  flag = "EspTwisted",  color = Color3.fromRGB(255, 60, 60) },
+    { key = "capsules", flag = "EspCapsules", color = Color3.fromRGB(80, 255, 120) },
+    { key = "items",    flag = "EspItems",    color = Color3.fromRGB(255, 210, 60) },
+    { key = "machines", flag = "EspMachines", color = Color3.fromRGB(90, 170, 255) },
+    { key = "puddles",  flag = "EspPuddles",  color = Color3.fromRGB(190, 110, 255) },
+}
+local MaxHighlights = 31 -- o Roblox não desenha Highlights ilimitados
+
+local function labelFor(kind, inst)
+    if kind == "twisted" then
+        return "Twisted " .. (inst.Name:gsub(Names.MonsterSuffix .. "$", ""))
+    end
+    if inst.Name == Names.FakeCapsule then return "CÁPSULA FALSA" end
+    if kind == "capsules" then
+        local prompt = inst:FindFirstChild("Prompt")
+        local monster = prompt and prompt:FindFirstChild("Monster")
+        if monster then
+            return "Cápsula " .. (tostring(monster.Value):gsub(Names.MonsterSuffix .. "$", ""))
+        end
+        return "Cápsula"
+    end
+    if kind == "puddles" then return "Poça de Ichor" end
+    if kind == "machines" then return "Máquina" end
+    return inst.Name
+end
+
+local function removeMarker(inst)
+    local m = markers[inst]
+    if not m then return end
+    m.billboard:Destroy()
+    if m.highlight then m.highlight:Destroy() end
+    markers[inst] = nil
+end
+
+local function updateEsp()
+    local wanted, highlights = {}, 0
+    local _, hrp = character()
+    for _, kind in ipairs(Kinds) do
+        if State[kind.flag] then
+            for _, inst in ipairs(world[kind.key]) do
+                local part = inst.Parent and partOf(inst)
+                local completed = kind.key == "machines" and machineStats(inst)
+                if part and not (completed and completed.Value == true) then
+                    wanted[inst] = true
+                    local m = markers[inst]
+                    if not m then
+                        local bb = make("BillboardGui", {
+                            Adornee = part, AlwaysOnTop = true, Size = UDim2.fromOffset(180, 24),
+                            StudsOffset = Vector3.new(0, 3, 0),
+                        }, espFolder)
+                        local label = make("TextLabel", {
+                            Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1,
+                            Font = Enum.Font.GothamBold, TextSize = 12,
+                            TextColor3 = kind.color, TextStrokeTransparency = 0,
+                        }, bb)
+                        m = { billboard = bb, label = label }
+                        markers[inst] = m
+                    end
+                    local text = labelFor(kind.key, inst)
+                    if hrp then
+                        text = text .. " [" .. math.floor((part.Position - hrp.Position).Magnitude) .. "]"
+                    end
+                    m.billboard.Adornee = part
+                    m.label.Text = text
+                    if highlights < MaxHighlights then
+                        highlights = highlights + 1
+                        if not m.highlight then
+                            m.highlight = make("Highlight", {
+                                Adornee = inst, FillColor = kind.color, OutlineColor = kind.color,
+                                FillTransparency = 0.6,
+                                DepthMode = Enum.HighlightDepthMode.AlwaysOnTop,
+                            }, espFolder)
+                        end
+                    elseif m.highlight then
+                        m.highlight:Destroy()
+                        m.highlight = nil
+                    end
+                end
+            end
+        end
+    end
+    for inst in pairs(markers) do
+        if not wanted[inst] then removeMarker(inst) end
+    end
+end
+
+----------------------------------------------------------------- auto farm
+
+local function available(inst)
+    return inst.Parent ~= nil and (skipped[inst] or 0) < os.clock()
+end
+
+local function nearest(candidates, from)
+    local best, bestPart, bestDistance = nil, nil, math.huge
+    for _, inst in ipairs(candidates) do
+        local part = available(inst) and partOf(inst)
+        if part and not twistedNear(part.Position) then
+            local distance = (part.Position - from).Magnitude
+            if distance < bestDistance then
+                best, bestPart, bestDistance = inst, part, distance
+            end
+        end
+    end
+    return best, bestPart
+end
+
+local function goTo(part)
+    local char = character()
+    if char then char:PivotTo(part.CFrame + Vector3.new(0, 3, 0)) end
+end
+
+local function goToElevator()
+    local folder = workspace:FindFirstChild(Names.Elevators)
+    local elevator = folder and (folder:FindFirstChild(Names.Elevator)
+        or folder:FindFirstChildOfClass("Model"))
+    local part = partOf(elevator)
+    if part then goTo(part) else status.Text = "Elevador não encontrado" end
+end
+
+local function promptOf(inst)
+    return inst:FindFirstChildWhichIsA("ProximityPrompt", true)
+end
+
+local function pickUp(inst, part)
+    local prompt = promptOf(inst)
+    if not prompt then
+        skipped[inst] = os.clock() + 30
+        return
+    end
+    goTo(part)
+    task.wait(0.3)
+    if State.Farm and inst.Parent then fireproximityprompt(prompt) end
+    task.wait(0.4)
+    -- se continuar no mapa (inventário cheio, por exemplo), não insiste
+    skipped[inst] = os.clock() + 20
+end
+
+local function repair(machine, part)
+    local completed = machineStats(machine)
+    local prompt = promptOf(machine)
+    if not prompt then
+        status.Text = "Máquina sem ProximityPrompt: use Diagnóstico"
+        skipped[machine] = os.clock() + 30
+        return
+    end
+    goTo(part)
+    task.wait(0.3)
+    fireproximityprompt(prompt)
+    local deadline = os.clock() + Config.MachineTimeout
+    while State.Farm and State.Running and machine.Parent and completed.Value ~= true do
+        local _, hrp = character()
+        if not hrp or panicActive() then return end
+        if twistedNear(hrp.Position) then
+            skipped[machine] = os.clock() + 15
+            goToElevator()
+            return
+        end
+        if os.clock() > deadline then
+            skipped[machine] = os.clock() + 60
+            return
+        end
+        status.Text = "Consertando máquina"
+        task.wait(0.25)
+    end
+end
+
+local function incompleteMachines()
+    local result = {}
+    for _, machine in ipairs(world.machines) do
+        local completed = machine.Parent and machineStats(machine)
+        if completed and completed.Value ~= true then table.insert(result, machine) end
+    end
+    return result
+end
+
+local function farmStep()
+    local _, hrp = character()
+    if not hrp then status.Text = "Sem personagem vivo" return end
+    if panicActive() then
+        status.Text = "Pânico: indo pro elevador"
+        goToElevator()
+        return
+    end
+    if twistedNear(hrp.Position) then
+        status.Text = "Twisted perto: fugindo"
+        goToElevator()
+        return
+    end
+
+    local realCapsules = {}
+    for _, inst in ipairs(world.capsules) do
+        if inst.Name == Names.Capsule then table.insert(realCapsules, inst) end
+    end
+    local target, part = nearest(realCapsules, hrp.Position)
+    if not target and State.FarmItems then target, part = nearest(world.items, hrp.Position) end
+    if target then
+        status.Text = "Coletando " .. target.Name
+        pickUp(target, part)
+        return
+    end
+
+    target, part = nearest(incompleteMachines(), hrp.Position)
+    if target then
+        repair(target, part)
+    else
+        status.Text = "Esperando alvo seguro"
+    end
+end
+
+----------------------------------------------------------------- skillcheck
+
+local function installSkillcheck()
+    if env.SquirmHubHooked then return true end
+    if not (getcallbackvalue and hookfunction) then return false end
+    local events = ReplicatedStorage:FindFirstChild("Events")
+    local remote = events and events:FindFirstChild("SkillcheckUpdate")
+    local callback = remote and getcallbackvalue(remote, "OnClientInvoke")
+    if not callback then return false end
+    local original
+    original = hookfunction(callback, function(...)
+        if env.SquirmHubSkill then return "supercomplete" end
+        return original(...)
+    end)
+    env.SquirmHubHooked = true
+    return true
+end
+
+----------------------------------------------------------------- diagnóstico
+
+local function diagnose()
+    scan()
+    local lines = {
+        "CurrentRoom: " .. tostring(workspace:FindFirstChild(Names.CurrentRoom) ~= nil),
+        "twisted=" .. #world.twisted .. " itens=" .. #world.items
+            .. " capsulas=" .. #world.capsules .. " pocas=" .. #world.puddles
+            .. " maquinas=" .. #world.machines,
+        "fireproximityprompt: " .. tostring(fireproximityprompt ~= nil),
+    }
+    local machine = world.machines[1]
+    if machine then
+        table.insert(lines, "Maquina: " .. machine:GetFullName())
+        for _, d in ipairs(machine:GetDescendants()) do
+            if not d:IsA("BasePart") then
+                table.insert(lines, "  " .. d.ClassName .. " " .. d.Name)
+            end
+        end
+    end
+    local events = ReplicatedStorage:FindFirstChild("Events")
+    for _, e in ipairs(events and events:GetChildren() or {}) do
+        table.insert(lines, "Evento: " .. e.ClassName .. " " .. e.Name)
+    end
+    local report = table.concat(lines, "\n")
+    print(report)
+    if setclipboard then setclipboard(report) end
+    status.Text = "Diagnóstico no console/área de transferência"
+end
+
+----------------------------------------------------------------- botões e loops
+
+toggle("ESP Twisteds", "EspTwisted")
+toggle("ESP Itens", "EspItems")
+toggle("ESP Cápsulas", "EspCapsules")
+toggle("ESP Poças de Ichor", "EspPuddles")
+toggle("ESP Máquinas", "EspMachines")
+toggle("Auto Farm", "Farm", function(on)
+    if on and not fireproximityprompt then
+        status.Text = "Seu executor não tem fireproximityprompt"
+    end
+end)
+toggle("Farm também pega itens", "FarmItems")
+button("Auto Skillcheck: OFF", function(b)
+    local enable = not env.SquirmHubSkill
+    if enable and not installSkillcheck() then
+        status.Text = "Skillcheck indisponível (entre numa partida)"
+        return
+    end
+    env.SquirmHubSkill = enable
+    b.Text = "Auto Skillcheck: " .. (enable and "ON" or "OFF")
+end)
+button("Ir pro elevador", goToElevator)
+button("Diagnóstico", diagnose)
+
+local function unload()
+    State.Running, State.Farm = false, false
+    env.SquirmHubSkill = false
+    for _, c in ipairs(connections) do c:Disconnect() end
+    markers
